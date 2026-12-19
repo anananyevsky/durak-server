@@ -1,0 +1,13 @@
+# Готовая конфигурация для бесплатного хостинга Render (https://render.com).
+# Как воспользоваться: загрузите файлы из папки server в репозиторий GitHub,
+# затем в Render: New -> Blueprint -> выберите репозиторий -> Apply.
+services:
+  - type: web
+    name: durak-server
+    runtime: python
+    plan: free
+    buildCommand: "echo no dependencies"
+    startCommand: "python -u server.py"
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.5"
