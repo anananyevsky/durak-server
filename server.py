@@ -52,6 +52,7 @@ REASONS = {
     204: "No Content",
     400: "Bad Request",
     401: "Unauthorized",
+    403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
     409: "Conflict",
@@ -98,6 +99,20 @@ class Database:
             " token_hash TEXT PRIMARY KEY,"
             " user_id TEXT NOT NULL,"
             " created_at BIGINT NOT NULL)"
+        )
+        self.execute(
+            "CREATE TABLE IF NOT EXISTS friend_requests ("
+            " from_id TEXT NOT NULL,"
+            " to_id TEXT NOT NULL,"
+            " created_at BIGINT NOT NULL,"
+            " PRIMARY KEY (from_id, to_id))"
+        )
+        self.execute(
+            "CREATE TABLE IF NOT EXISTS friendships ("
+            " user_id TEXT NOT NULL,"
+            " friend_id TEXT NOT NULL,"
+            " created_at BIGINT NOT NULL,"
+            " PRIMARY KEY (user_id, friend_id))"
         )
 
     def query(self, sql, params=()):
@@ -198,11 +213,7 @@ def issue_token(user_id):
     return token
 
 
-def bearer_user(headers):
-    auth = headers.get("authorization", "")
-    if not auth.lower().startswith("bearer "):
-        return None
-    token = auth[7:].strip()
+def user_by_token(token):
     if not token:
         return None
     rows = DB.query(
@@ -210,6 +221,174 @@ def bearer_user(headers):
         (token_hash(token),),
     )
     return rows[0] if rows else None
+
+
+def bearer_user(headers):
+    auth = headers.get("authorization", "")
+    if not auth.lower().startswith("bearer "):
+        return None
+    return user_by_token(auth[7:].strip())
+
+
+# --------------------------------------------------------------------------
+#  Друзья и присутствие в сети
+# --------------------------------------------------------------------------
+
+ONLINE = {}  # user_id -> set of Conn (авторизованные WebSocket-подключения)
+
+
+def push_to_user(user_id, obj):
+    """Отправить событие всем открытым сокетам пользователя. True — если дошло хотя бы до одного."""
+    sent = False
+    for conn in list(ONLINE.get(user_id, ())):
+        try:
+            asyncio.run_coroutine_threadsafe(conn.send_json(obj), conn.loop)
+            sent = True
+        except Exception:
+            pass
+    return sent
+
+
+def add_friendship(a, b):
+    try:
+        DB.execute(
+            "INSERT INTO friendships (user_id, friend_id, created_at) VALUES (?, ?, ?)",
+            (a, b, int(time.time())),
+        )
+    except Exception:
+        pass
+
+
+def api_friends(headers):
+    user = bearer_user(headers)
+    if not user:
+        return 401, {"error": "unauthorized"}
+    uid = user["id"]
+    friends = DB.query(
+        "SELECT u.* FROM friendships f JOIN users u ON u.id = f.friend_id"
+        " WHERE f.user_id = ? ORDER BY u.name_lower",
+        (uid,),
+    )
+    incoming = DB.query(
+        "SELECT u.* FROM friend_requests r JOIN users u ON u.id = r.from_id"
+        " WHERE r.to_id = ? ORDER BY r.created_at",
+        (uid,),
+    )
+    outgoing = DB.query(
+        "SELECT u.* FROM friend_requests r JOIN users u ON u.id = r.to_id"
+        " WHERE r.from_id = ? ORDER BY r.created_at",
+        (uid,),
+    )
+    return 200, {
+        "friends": [
+            {"id": u["id"], "name": u["name"], "online": bool(ONLINE.get(u["id"]))} for u in friends
+        ],
+        "incoming": [{"id": u["id"], "name": u["name"]} for u in incoming],
+        "outgoing": [{"id": u["id"], "name": u["name"]} for u in outgoing],
+    }
+
+
+def api_friend_request(headers, body):
+    user = bearer_user(headers)
+    if not user:
+        return 401, {"error": "unauthorized"}
+    target_id = str(body.get("id") or "").strip().upper()
+    if not ID_RE.match(target_id):
+        return 404, {"error": "not_found"}
+    if target_id == user["id"]:
+        return 400, {"error": "self"}
+    rows = DB.query("SELECT * FROM users WHERE id = ?", (target_id,))
+    if not rows:
+        return 404, {"error": "not_found"}
+    target = rows[0]
+    if DB.query("SELECT 1 FROM friendships WHERE user_id = ? AND friend_id = ?", (user["id"], target_id)):
+        return 200, {"status": "already_friends"}
+    if DB.query("SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?", (target_id, user["id"])):
+        # Встречная заявка — сразу становимся друзьями.
+        add_friendship(user["id"], target_id)
+        add_friendship(target_id, user["id"])
+        DB.execute(
+            "DELETE FROM friend_requests WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)",
+            (user["id"], target_id, target_id, user["id"]),
+        )
+        push_to_user(target_id, {"t": "friend_accepted", "by": {"id": user["id"], "name": user["name"]}})
+        return 200, {"status": "accepted"}
+    if DB.query("SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?", (user["id"], target_id)):
+        return 200, {"status": "pending"}
+    DB.execute(
+        "INSERT INTO friend_requests (from_id, to_id, created_at) VALUES (?, ?, ?)",
+        (user["id"], target_id, int(time.time())),
+    )
+    push_to_user(target_id, {"t": "friend_request", "from": {"id": user["id"], "name": user["name"]}})
+    return 200, {"status": "pending"}
+
+
+def api_friend_accept(headers, body):
+    user = bearer_user(headers)
+    if not user:
+        return 401, {"error": "unauthorized"}
+    target_id = str(body.get("id") or "").strip().upper()
+    if not DB.query("SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?", (target_id, user["id"])):
+        return 404, {"error": "no_request"}
+    add_friendship(user["id"], target_id)
+    add_friendship(target_id, user["id"])
+    DB.execute(
+        "DELETE FROM friend_requests WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)",
+        (user["id"], target_id, target_id, user["id"]),
+    )
+    push_to_user(target_id, {"t": "friend_accepted", "by": {"id": user["id"], "name": user["name"]}})
+    return 200, {"ok": True}
+
+
+def api_friend_decline(headers, body):
+    user = bearer_user(headers)
+    if not user:
+        return 401, {"error": "unauthorized"}
+    target_id = str(body.get("id") or "").strip().upper()
+    DB.execute("DELETE FROM friend_requests WHERE from_id = ? AND to_id = ?", (target_id, user["id"]))
+    return 200, {"ok": True}
+
+
+def api_friend_cancel(headers, body):
+    user = bearer_user(headers)
+    if not user:
+        return 401, {"error": "unauthorized"}
+    target_id = str(body.get("id") or "").strip().upper()
+    DB.execute("DELETE FROM friend_requests WHERE from_id = ? AND to_id = ?", (user["id"], target_id))
+    return 200, {"ok": True}
+
+
+def api_friend_remove(headers, body):
+    user = bearer_user(headers)
+    if not user:
+        return 401, {"error": "unauthorized"}
+    target_id = str(body.get("id") or "").strip().upper()
+    DB.execute(
+        "DELETE FROM friendships WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)",
+        (user["id"], target_id, target_id, user["id"]),
+    )
+    DB.execute(
+        "DELETE FROM friend_requests WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)",
+        (user["id"], target_id, target_id, user["id"]),
+    )
+    return 200, {"ok": True}
+
+
+def api_friend_invite(headers, body):
+    user = bearer_user(headers)
+    if not user:
+        return 401, {"error": "unauthorized"}
+    target_id = str(body.get("id") or "").strip().upper()
+    code = str(body.get("code") or "").strip().upper()
+    if not re.match(r"^[A-Z0-9]{4,8}$", code):
+        return 400, {"error": "bad_code"}
+    if not DB.query("SELECT 1 FROM friendships WHERE user_id = ? AND friend_id = ?", (user["id"], target_id)):
+        return 403, {"error": "not_friends"}
+    delivered = push_to_user(
+        target_id,
+        {"t": "invite", "from": {"id": user["id"], "name": user["name"]}, "code": code},
+    )
+    return 200, {"ok": True, "delivered": delivered}
 
 
 def api_register(body):
@@ -308,6 +487,20 @@ def handle_api(method, path, headers, body):
             return api_sync(headers, data)
         if path == "/api/logout" and method == "POST":
             return api_logout(headers)
+        if path == "/api/friends" and method == "GET":
+            return api_friends(headers)
+        if path == "/api/friends/request" and method == "POST":
+            return api_friend_request(headers, data)
+        if path == "/api/friends/accept" and method == "POST":
+            return api_friend_accept(headers, data)
+        if path == "/api/friends/decline" and method == "POST":
+            return api_friend_decline(headers, data)
+        if path == "/api/friends/cancel" and method == "POST":
+            return api_friend_cancel(headers, data)
+        if path == "/api/friends/remove" and method == "POST":
+            return api_friend_remove(headers, data)
+        if path == "/api/friends/invite" and method == "POST":
+            return api_friend_invite(headers, data)
         return 404, {"error": "not_found"}
     except Exception as exc:  # noqa: BLE001
         log("api error:", repr(exc))
@@ -359,6 +552,8 @@ class Conn:
         self.role = None
         self.name = ""
         self.closed = False
+        self.user_id = None
+        self.loop = asyncio.get_running_loop()
         self.send_lock = asyncio.Lock()
 
     async def send_frame(self, opcode, payload=b""):
@@ -510,6 +705,7 @@ class Server:
             log("error:", repr(exc))
         finally:
             self.leave(conn)
+            self.unregister_presence(conn)
             conn.closed = True
             try:
                 writer.close()
@@ -535,6 +731,34 @@ class Server:
             await self.relay(conn, obj)
         elif kind == "leave":
             self.leave(conn)
+        elif kind == "auth":
+            await self.auth_conn(conn, obj)
+
+    async def auth_conn(self, conn, obj):
+        """Авторизация WebSocket по токену аккаунта: нужна для уведомлений о друзьях и приглашениях."""
+        token = str(obj.get("token") or "").strip()
+        try:
+            user = await asyncio.to_thread(user_by_token, token)
+        except Exception as exc:  # noqa: BLE001
+            log("auth error:", repr(exc))
+            user = None
+        if not user:
+            await conn.send_json({"t": "auth_error"})
+            return
+        self.unregister_presence(conn)
+        conn.user_id = user["id"]
+        ONLINE.setdefault(conn.user_id, set()).add(conn)
+        await conn.send_json({"t": "auth_ok", "id": user["id"], "name": user["name"]})
+
+    def unregister_presence(self, conn):
+        uid = conn.user_id
+        if uid:
+            conns = ONLINE.get(uid)
+            if conns is not None:
+                conns.discard(conn)
+                if not conns:
+                    ONLINE.pop(uid, None)
+        conn.user_id = None
 
     def new_code(self):
         for _ in range(10000):

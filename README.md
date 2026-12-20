@@ -83,6 +83,31 @@ API аккаунтов (JSON, `Content-Type: application/json`):
 Пароли хранятся как PBKDF2-SHA256 (120 000 итераций, соль), токены — только как SHA-256 хэш.
 В `users` заранее есть поля `google_sub` и `email` — под будущий вход через Google.
 
+Друзья и приглашения (v4.0, токен в `Authorization: Bearer <token>`, таблицы `friend_requests` и `friendships`):
+
+| Метод и путь | Тело | Ответ |
+|---|---|---|
+| `GET /api/friends` | — | `{"friends":[{"id","name","online"}],"incoming":[{"id","name"}],"outgoing":[{"id","name"}]}` |
+| `POST /api/friends/request` | `{"id":"D-XXXXXX"}` | `{"status":"pending"}` / `"accepted"` (встречная заявка) / `"already_friends"` |
+| `POST /api/friends/accept` | `{"id":"D-XXXXXX"}` | `{"ok":true}` (заявка должна быть входящей) |
+| `POST /api/friends/decline` | `{"id":"D-XXXXXX"}` | `{"ok":true}` |
+| `POST /api/friends/cancel` | `{"id":"D-XXXXXX"}` | `{"ok":true}` — отменить свою исходящую заявку |
+| `POST /api/friends/remove` | `{"id":"D-XXXXXX"}` | `{"ok":true}` — удалить из друзей |
+| `POST /api/friends/invite` | `{"id":"D-XXXXXX","code":"ABC123"}` | `{"ok":true,"delivered":true/false}` — только для друзей |
+
+Ошибки друзей: `400 self`, `403 not_friends`, `404 not_found/no_request`.
+
+Уведомления по WebSocket (тот же адрес, что и комната): после подключения клиент шлёт
+`{"t":"auth","token":"<токен>"}`; сервер отвечает `{"t":"auth_ok","id","name"}` или
+`{"t":"auth_error"}` и присылает события:
+
+- `{"t":"friend_request","from":{"id","name"}}` — новая входящая заявка;
+- `{"t":"friend_accepted","by":{"id","name"}}` — вашу заявку приняли (или встречная заявка);
+- `{"t":"invite","from":{"id","name"},"code":"ABC123"}` — приглашение в комнату.
+
+Сокет с авторизацией также считается «в сети» в списке друзей. Присутствие и доставка
+уведомлений хранятся в памяти процесса — одного экземпляра сервера достаточно.
+
 ### Railway / Koyeb / другие
 
 Подойдёт любой хостинг, который умеет WebSocket и Docker (в папке есть `Dockerfile`): Railway (**New Project →
