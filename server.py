@@ -42,7 +42,7 @@ CODE_LENGTH = 6
 
 PBKDF2_ITERATIONS = 120_000
 NAME_RE = re.compile(r"^[\w \-]{2,20}$", re.UNICODE)
-ID_RE = re.compile(r"^D-[A-Z2-9]{6}$")
+ID_RE = re.compile(r"^D-[A-Z0-9]{6}$")
 DEFAULT_COINS = 1000
 MAX_COINS = 10_000_000
 MAX_STAT = 1_000_000
@@ -161,6 +161,33 @@ def verify_password(password, stored):
 
 def token_hash(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+ADMIN_NAME = os.environ.get("ADMIN_NAME", "an").strip()
+ADMIN_ID = os.environ.get("ADMIN_ID", "D-000001").strip().upper()
+
+
+def ensure_admin_id():
+    """Красивый ID для аккаунта администратора (по умолчанию «an» → D-000001)."""
+    if not ADMIN_NAME or not ID_RE.match(ADMIN_ID):
+        return
+    rows = DB.query("SELECT * FROM users WHERE name_lower = ?", (ADMIN_NAME.lower(),))
+    if not rows:
+        return
+    user = rows[0]
+    if user["id"] == ADMIN_ID:
+        return
+    if DB.query("SELECT 1 FROM users WHERE id = ?", (ADMIN_ID,)):
+        log("admin id is already taken:", ADMIN_ID)
+        return
+    old = user["id"]
+    DB.execute("UPDATE users SET id = ? WHERE id = ?", (ADMIN_ID, old))
+    DB.execute("UPDATE tokens SET user_id = ? WHERE user_id = ?", (ADMIN_ID, old))
+    DB.execute("UPDATE friend_requests SET from_id = ? WHERE from_id = ?", (ADMIN_ID, old))
+    DB.execute("UPDATE friend_requests SET to_id = ? WHERE to_id = ?", (ADMIN_ID, old))
+    DB.execute("UPDATE friendships SET user_id = ? WHERE user_id = ?", (ADMIN_ID, old))
+    DB.execute("UPDATE friendships SET friend_id = ? WHERE friend_id = ?", (ADMIN_ID, old))
+    log("admin id:", old, "->", ADMIN_ID)
 
 
 def clean_name(raw):
@@ -861,6 +888,7 @@ async def main():
     try:
         DB.init()
         log("database:", "Postgres (DATABASE_URL)" if DB.is_pg else "SQLite (durak.db)")
+        ensure_admin_id()
     except Exception as exc:  # noqa: BLE001
         log("database init error:", repr(exc))
     port = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("PORT", "8080"))
