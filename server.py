@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""WebSocket-сервер для онлайн-игры «Дурак».
+"""Сервер онлайн-игры «Дурак»: WebSocket-комнаты + аккаунты (Neon Postgres / SQLite).
 
-Только стандартная библиотека Python 3.8+, ничего доустанавливать не нужно.
 Запуск:  python server.py [порт]     (по умолчанию 8080, либо переменная окружения PORT)
 
-Как это работает:
+Аккаунты:
+  * если задана переменная окружения DATABASE_URL (Postgres/Neon) — данные хранятся там;
+    иначе используется локальный файл SQLite (durak.db) — удобно для разработки и тестов;
+  * POST /api/register  {"name","password","id"?,"coins"?,"wins"?,"losses"?,"draws"?}
+  * POST /api/login     {"name","password"}
+  * GET  /api/me        (Authorization: Bearer <token>)
+  * POST /api/sync      {"coins","wins","losses","draws"} (Authorization: Bearer <token>)
+  * POST /api/logout    (Authorization: Bearer <token>)
+  * пароли хранятся как PBKDF2-SHA256 с солью, токены — только в виде SHA-256 хэша.
+
+Онлайн-игра:
   * один из игроков создаёт комнату ({"t":"create"}) и получает 6-символьный код;
   * второй входит по коду ({"t":"join","code":"ABC123"});
   * сервер пересылает сообщения между двумя участниками комнаты ({"t":"relay","d":...});
@@ -15,22 +24,315 @@
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import os
+import re
 import secrets
 import socket
+import sqlite3
 import struct
 import sys
+import time
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 MAX_MESSAGE = 1024 * 1024
 CODE_LENGTH = 6
 
+PBKDF2_ITERATIONS = 120_000
+NAME_RE = re.compile(r"^[\w \-]{2,20}$", re.UNICODE)
+ID_RE = re.compile(r"^D-[A-Z2-9]{6}$")
+DEFAULT_COINS = 1000
+MAX_COINS = 10_000_000
+MAX_STAT = 1_000_000
+
+REASONS = {
+    200: "OK",
+    204: "No Content",
+    400: "Bad Request",
+    401: "Unauthorized",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    409: "Conflict",
+    500: "Internal Server Error",
+}
+
 
 def log(*args):
     print("[durak]", *args, flush=True)
 
+
+# --------------------------------------------------------------------------
+#  База данных: Postgres (Neon) через DATABASE_URL или SQLite для локальной разработки
+# --------------------------------------------------------------------------
+
+class Database:
+    def __init__(self):
+        self.dsn = os.environ.get("DATABASE_URL", "").strip()
+        self.is_pg = bool(self.dsn)
+        self.sqlite = None
+        if not self.is_pg:
+            path = os.environ.get("SQLITE_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "durak.db"))
+            self.sqlite = sqlite3.connect(path, check_same_thread=False)
+            self.sqlite.row_factory = sqlite3.Row
+
+    def init(self):
+        self.execute(
+            "CREATE TABLE IF NOT EXISTS users ("
+            " id TEXT PRIMARY KEY,"
+            " name TEXT NOT NULL,"
+            " name_lower TEXT NOT NULL UNIQUE,"
+            " pass_hash TEXT NOT NULL,"
+            " coins INTEGER NOT NULL DEFAULT 1000,"
+            " wins INTEGER NOT NULL DEFAULT 0,"
+            " losses INTEGER NOT NULL DEFAULT 0,"
+            " draws INTEGER NOT NULL DEFAULT 0,"
+            " google_sub TEXT,"
+            " email TEXT,"
+            " created_at BIGINT NOT NULL,"
+            " last_seen BIGINT NOT NULL)"
+        )
+        self.execute(
+            "CREATE TABLE IF NOT EXISTS tokens ("
+            " token_hash TEXT PRIMARY KEY,"
+            " user_id TEXT NOT NULL,"
+            " created_at BIGINT NOT NULL)"
+        )
+
+    def query(self, sql, params=()):
+        """SELECT: возвращает список словарей."""
+        if self.is_pg:
+            import psycopg
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(sql.replace("?", "%s"), params)
+                    cols = [d.name for d in cur.description]
+                    return [dict(zip(cols, row)) for row in cur.fetchall()]
+        cur = self.sqlite.execute(sql, params)
+        rows = [dict(r) for r in cur.fetchall()]
+        self.sqlite.commit()
+        return rows
+
+    def execute(self, sql, params=()):
+        """INSERT/UPDATE/DELETE."""
+        if self.is_pg:
+            import psycopg
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(sql.replace("?", "%s"), params)
+            return
+        self.sqlite.execute(sql, params)
+        self.sqlite.commit()
+
+
+DB = Database()
+
+
+def hash_password(password):
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), PBKDF2_ITERATIONS)
+    return f"pbkdf2${PBKDF2_ITERATIONS}${salt}${digest.hex()}"
+
+
+def verify_password(password, stored):
+    try:
+        _, iterations, salt, expected = stored.split("$")
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), int(iterations))
+        return hmac.compare_digest(digest.hex(), expected)
+    except Exception:
+        return False
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def clean_name(raw):
+    name = " ".join(str(raw or "").split())
+    if not NAME_RE.match(name):
+        return None
+    return name
+
+
+def clean_password(raw):
+    pw = str(raw or "")
+    if not (4 <= len(pw) <= 64):
+        return None
+    return pw
+
+
+def nn(value, default, cap):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0, min(cap, n))
+
+
+def profile_of(row):
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "coins": row["coins"],
+        "wins": row["wins"],
+        "losses": row["losses"],
+        "draws": row["draws"],
+    }
+
+
+def new_user_id():
+    for _ in range(10000):
+        uid = "D-" + "".join(secrets.choice(ALPHABET) for _ in range(6))
+        if not DB.query("SELECT id FROM users WHERE id = ?", (uid,)):
+            return uid
+    raise RuntimeError("no free user ids")
+
+
+def issue_token(user_id):
+    token = secrets.token_urlsafe(32)
+    DB.execute(
+        "INSERT INTO tokens (token_hash, user_id, created_at) VALUES (?, ?, ?)",
+        (token_hash(token), user_id, int(time.time())),
+    )
+    return token
+
+
+def bearer_user(headers):
+    auth = headers.get("authorization", "")
+    if not auth.lower().startswith("bearer "):
+        return None
+    token = auth[7:].strip()
+    if not token:
+        return None
+    rows = DB.query(
+        "SELECT u.* FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?",
+        (token_hash(token),),
+    )
+    return rows[0] if rows else None
+
+
+def api_register(body):
+    name = clean_name(body.get("name"))
+    if not name:
+        return 400, {"error": "bad_name"}
+    password = clean_password(body.get("password"))
+    if not password:
+        return 400, {"error": "bad_password"}
+    if DB.query("SELECT id FROM users WHERE name_lower = ?", (name.lower(),)):
+        return 409, {"error": "name_taken"}
+    uid = str(body.get("id") or "").strip().upper()
+    if not ID_RE.match(uid) or DB.query("SELECT id FROM users WHERE id = ?", (uid,)):
+        uid = new_user_id()
+    coins = nn(body.get("coins"), DEFAULT_COINS, MAX_COINS)
+    wins = nn(body.get("wins"), 0, MAX_STAT)
+    losses = nn(body.get("losses"), 0, MAX_STAT)
+    draws = nn(body.get("draws"), 0, MAX_STAT)
+    now = int(time.time())
+    try:
+        DB.execute(
+            "INSERT INTO users (id, name, name_lower, pass_hash, coins, wins, losses, draws,"
+            " google_sub, email, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (uid, name, name.lower(), hash_password(password), coins, wins, losses, draws, None, None, now, now),
+        )
+    except Exception:
+        # Гонка двух одновременных регистраций с одинаковым ником.
+        if DB.query("SELECT id FROM users WHERE name_lower = ?", (name.lower(),)):
+            return 409, {"error": "name_taken"}
+        raise
+    token = issue_token(uid)
+    log("account registered", uid, name)
+    return 200, {"token": token, "profile": profile_of(DB.query("SELECT * FROM users WHERE id = ?", (uid,))[0])}
+
+
+def api_login(body):
+    name = str(body.get("name") or "").strip().lower()
+    password = str(body.get("password") or "")
+    rows = DB.query("SELECT * FROM users WHERE name_lower = ?", (name,))
+    if not rows or not verify_password(password, rows[0]["pass_hash"]):
+        return 401, {"error": "invalid_credentials"}
+    user = rows[0]
+    DB.execute("UPDATE users SET last_seen = ? WHERE id = ?", (int(time.time()), user["id"]))
+    token = issue_token(user["id"])
+    log("account login", user["id"], user["name"])
+    return 200, {"token": token, "profile": profile_of(user)}
+
+
+def api_me(headers):
+    user = bearer_user(headers)
+    if not user:
+        return 401, {"error": "unauthorized"}
+    return 200, {"profile": profile_of(user)}
+
+
+def api_sync(headers, body):
+    user = bearer_user(headers)
+    if not user:
+        return 401, {"error": "unauthorized"}
+    coins = nn(body.get("coins"), user["coins"], MAX_COINS)
+    wins = nn(body.get("wins"), user["wins"], MAX_STAT)
+    losses = nn(body.get("losses"), user["losses"], MAX_STAT)
+    draws = nn(body.get("draws"), user["draws"], MAX_STAT)
+    DB.execute(
+        "UPDATE users SET coins = ?, wins = ?, losses = ?, draws = ?, last_seen = ? WHERE id = ?",
+        (coins, wins, losses, draws, int(time.time()), user["id"]),
+    )
+    updated = DB.query("SELECT * FROM users WHERE id = ?", (user["id"],))[0]
+    return 200, {"profile": profile_of(updated)}
+
+
+def api_logout(headers):
+    auth = headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        if token:
+            DB.execute("DELETE FROM tokens WHERE token_hash = ?", (token_hash(token),))
+    return 200, {"ok": True}
+
+
+def handle_api(method, path, headers, body):
+    try:
+        data = json.loads(body.decode("utf-8")) if body else {}
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        return 400, {"error": "bad_json"}
+    try:
+        if path == "/api/register" and method == "POST":
+            return api_register(data)
+        if path == "/api/login" and method == "POST":
+            return api_login(data)
+        if path == "/api/me" and method == "GET":
+            return api_me(headers)
+        if path == "/api/sync" and method == "POST":
+            return api_sync(headers, data)
+        if path == "/api/logout" and method == "POST":
+            return api_logout(headers)
+        return 404, {"error": "not_found"}
+    except Exception as exc:  # noqa: BLE001
+        log("api error:", repr(exc))
+        return 500, {"error": "server_error"}
+
+
+def json_response(status, obj):
+    if status == 204:
+        return b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    head = (
+        f"HTTP/1.1 {status} {REASONS.get(status, 'OK')}\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        f"Content-Length: {len(payload)}\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Connection: close\r\n\r\n"
+    )
+    return head.encode("ascii") + payload
+
+
+# --------------------------------------------------------------------------
+#  WebSocket
+# --------------------------------------------------------------------------
 
 def encode_frame(opcode, payload=b""):
     """Кадр WebSocket от сервера клиенту (без маскирования)."""
@@ -117,13 +419,44 @@ class Server:
             writer.close()
             return
 
-        lines = raw.decode("latin1").split("\r\n")
+        head, _, rest = raw.partition(b"\r\n\r\n")
+        lines = head.decode("latin1").split("\r\n")
         request = lines[0].split(" ") if lines else [""]
+        method = request[0].upper() if request else "GET"
+        path = request[1].split("?", 1)[0] if len(request) > 1 else "/"
         headers = {}
         for line in lines[1:]:
             if ":" in line:
                 key, value = line.split(":", 1)
                 headers[key.strip().lower()] = value.strip()
+
+        # --- HTTP API аккаунтов ---
+        if path.startswith("/api/"):
+            try:
+                length = int(headers.get("content-length", "0") or "0")
+            except ValueError:
+                length = 0
+            length = max(0, min(MAX_MESSAGE, length))
+            body = rest
+            try:
+                while len(body) < length:
+                    chunk = await asyncio.wait_for(reader.read(length - len(body)), timeout=10)
+                    if not chunk:
+                        break
+                    body += chunk
+            except Exception:
+                pass
+            if method == "OPTIONS":
+                writer.write(json_response(204, {}))
+            else:
+                status, obj = await asyncio.to_thread(handle_api, method, path, headers, body[:length])
+                writer.write(json_response(status, obj))
+            try:
+                await writer.drain()
+            except Exception:
+                pass
+            writer.close()
+            return
 
         key = headers.get("sec-websocket-key")
         if not key or "upgrade" not in headers.get("connection", "").lower():
@@ -301,6 +634,11 @@ async def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+    try:
+        DB.init()
+        log("database:", "Postgres (DATABASE_URL)" if DB.is_pg else "SQLite (durak.db)")
+    except Exception as exc:  # noqa: BLE001
+        log("database init error:", repr(exc))
     port = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("PORT", "8080"))
     server = Server()
     tcp = await asyncio.start_server(server.handle_client, "0.0.0.0", port)
