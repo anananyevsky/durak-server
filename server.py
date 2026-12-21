@@ -12,14 +12,17 @@
   * GET  /api/me        (Authorization: Bearer <token>)
   * POST /api/sync      {"coins","wins","losses","draws"} (Authorization: Bearer <token>)
   * POST /api/logout    (Authorization: Bearer <token>)
+  * GET  /api/profile/{id}  — публичный профиль (без авторизации)
+  * /api/admin/*       — только для администратора (ADMIN_ID, по умолчанию D-000001)
   * пароли хранятся как PBKDF2-SHA256 с солью, токены — только в виде SHA-256 хэша.
 
 Онлайн-игра:
   * один из игроков создаёт комнату ({"t":"create"}) и получает 6-символьный код;
-  * второй входит по коду ({"t":"join","code":"ABC123"});
-  * сервер пересылает сообщения между двумя участниками комнаты ({"t":"relay","d":...});
-  * если кто-то отключился, второй получает {"t":"peer_left"}.
-Правила игры живут в приложении: хост хранит состояние партии и присылает его гостю.
+  * остальные входят по коду ({"t":"join","code":"ABC123"}) — всего до 6 мест (seat 0 — хост);
+  * сервер пересылает сообщения между участниками комнаты ({"t":"relay","d":...});
+  * если кто-то отключился, остальные получают {"t":"peer_left"}, при уходе хоста — {"t":"room_closed"}.
+Правила игры живут в приложении: хост хранит состояние партии и рассылает его участникам.
+Бан (banned_until) запрещает только онлайн-игру: вход, профиль, друзья и синхронизация работают.
 """
 import asyncio
 import base64
@@ -46,6 +49,8 @@ ID_RE = re.compile(r"^D-[A-Z0-9]{6}$")
 DEFAULT_COINS = 1000
 MAX_COINS = 10_000_000
 MAX_STAT = 1_000_000
+MAX_SEATS = 6
+MAX_BAN_MINUTES = 525_600  # год
 
 REASONS = {
     200: "OK",
@@ -86,9 +91,12 @@ class Database:
             " name_lower TEXT NOT NULL UNIQUE,"
             " pass_hash TEXT NOT NULL,"
             " coins INTEGER NOT NULL DEFAULT 1000,"
+            " max_coins INTEGER NOT NULL DEFAULT 0,"
             " wins INTEGER NOT NULL DEFAULT 0,"
             " losses INTEGER NOT NULL DEFAULT 0,"
             " draws INTEGER NOT NULL DEFAULT 0,"
+            " banned_until BIGINT,"
+            " ban_reason TEXT,"
             " google_sub TEXT,"
             " email TEXT,"
             " created_at BIGINT NOT NULL,"
@@ -114,6 +122,16 @@ class Database:
             " created_at BIGINT NOT NULL,"
             " PRIMARY KEY (user_id, friend_id))"
         )
+        # Миграция уже существующих баз (SQLite/Postgres): колонки добавляются по одной, повторно — без ошибки.
+        for column_sql in (
+            "max_coins INTEGER NOT NULL DEFAULT 0",
+            "banned_until BIGINT",
+            "ban_reason TEXT",
+        ):
+            try:
+                self.execute(f"ALTER TABLE users ADD COLUMN {column_sql}")
+            except Exception:
+                pass
 
     def query(self, sql, params=()):
         """SELECT: возвращает список словарей."""
@@ -213,14 +231,38 @@ def nn(value, default, cap):
 
 
 def profile_of(row):
+    until = int(row.get("banned_until") or 0)
     return {
         "id": row["id"],
         "name": row["name"],
         "coins": row["coins"],
+        "max_coins": row.get("max_coins") or 0,
         "wins": row["wins"],
         "losses": row["losses"],
         "draws": row["draws"],
+        "banned_until": until if until > int(time.time()) else 0,
     }
+
+
+def active_ban_until(value):
+    """Epoch окончания активного бана либо 0."""
+    until = int(value or 0)
+    return until if until > int(time.time()) else 0
+
+
+def is_banned(user):
+    return bool(user) and active_ban_until(user.get("banned_until")) > 0
+
+
+def ban_info(user):
+    return {"error": "banned", "until": int(user.get("banned_until") or 0)}
+
+
+def ban_until_of_user(user_id):
+    rows = DB.query("SELECT banned_until FROM users WHERE id = ?", (user_id,))
+    if not rows:
+        return 0
+    return active_ban_until(rows[0].get("banned_until"))
 
 
 def new_user_id():
@@ -405,12 +447,17 @@ def api_friend_invite(headers, body):
     user = bearer_user(headers)
     if not user:
         return 401, {"error": "unauthorized"}
+    if is_banned(user):
+        return 403, ban_info(user)
     target_id = str(body.get("id") or "").strip().upper()
     code = str(body.get("code") or "").strip().upper()
     if not re.match(r"^[A-Z0-9]{4,8}$", code):
         return 400, {"error": "bad_code"}
     if not DB.query("SELECT 1 FROM friendships WHERE user_id = ? AND friend_id = ?", (user["id"], target_id)):
         return 403, {"error": "not_friends"}
+    targets = DB.query("SELECT * FROM users WHERE id = ?", (target_id,))
+    if targets and is_banned(targets[0]):
+        return 403, {"error": "target_banned"}
     delivered = push_to_user(
         target_id,
         {"t": "invite", "from": {"id": user["id"], "name": user["name"]}, "code": code},
@@ -437,9 +484,9 @@ def api_register(body):
     now = int(time.time())
     try:
         DB.execute(
-            "INSERT INTO users (id, name, name_lower, pass_hash, coins, wins, losses, draws,"
-            " google_sub, email, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (uid, name, name.lower(), hash_password(password), coins, wins, losses, draws, None, None, now, now),
+            "INSERT INTO users (id, name, name_lower, pass_hash, coins, max_coins, wins, losses, draws,"
+            " google_sub, email, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (uid, name, name.lower(), hash_password(password), coins, coins, wins, losses, draws, None, None, now, now),
         )
     except Exception:
         # Гонка двух одновременных регистраций с одинаковым ником.
@@ -479,11 +526,131 @@ def api_sync(headers, body):
     wins = nn(body.get("wins"), user["wins"], MAX_STAT)
     losses = nn(body.get("losses"), user["losses"], MAX_STAT)
     draws = nn(body.get("draws"), user["draws"], MAX_STAT)
+    max_coins = max(int(user.get("max_coins") or 0), coins)
     DB.execute(
-        "UPDATE users SET coins = ?, wins = ?, losses = ?, draws = ?, last_seen = ? WHERE id = ?",
-        (coins, wins, losses, draws, int(time.time()), user["id"]),
+        "UPDATE users SET coins = ?, max_coins = ?, wins = ?, losses = ?, draws = ?, last_seen = ? WHERE id = ?",
+        (coins, max_coins, wins, losses, draws, int(time.time()), user["id"]),
     )
     updated = DB.query("SELECT * FROM users WHERE id = ?", (user["id"],))[0]
+    return 200, {"profile": profile_of(updated)}
+
+
+def api_profile(raw_id):
+    """Публичный профиль игрока (без авторизации)."""
+    uid = str(raw_id or "").strip().upper()
+    if not ID_RE.match(uid):
+        return 404, {"error": "not_found"}
+    rows = DB.query("SELECT * FROM users WHERE id = ?", (uid,))
+    if not rows:
+        return 404, {"error": "not_found"}
+    return 200, {"profile": profile_of(rows[0]), "online": bool(ONLINE.get(uid))}
+
+
+# --------------------------------------------------------------------------
+#  Администратор (только пользователь с id == ADMIN_ID)
+# --------------------------------------------------------------------------
+
+def require_admin(headers):
+    user = bearer_user(headers)
+    if not user:
+        return None, (401, {"error": "unauthorized"})
+    if user["id"] != ADMIN_ID:
+        return None, (403, {"error": "forbidden"})
+    return user, None
+
+
+def api_admin_users(headers):
+    _, err = require_admin(headers)
+    if err:
+        return err
+    rows = DB.query("SELECT * FROM users ORDER BY id LIMIT 200")
+    users = []
+    for row in rows:
+        users.append({
+            "id": row["id"],
+            "name": row["name"],
+            "coins": row["coins"],
+            "max_coins": row.get("max_coins") or 0,
+            "wins": row["wins"],
+            "losses": row["losses"],
+            "draws": row["draws"],
+            "banned_until": active_ban_until(row.get("banned_until")),
+            "online": bool(ONLINE.get(row["id"])),
+        })
+    return 200, {"users": users}
+
+
+def parse_strict_int(raw):
+    """Целое из JSON-значения; bool, дробные float и нечисловые строки → None."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, float) and not raw.is_integer():
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def api_admin_grant(headers, body):
+    _, err = require_admin(headers)
+    if err:
+        return err
+    target_id = str(body.get("id") or "").strip().upper()
+    rows = DB.query("SELECT * FROM users WHERE id = ?", (target_id,))
+    if not rows:
+        return 404, {"error": "not_found"}
+    target = rows[0]
+    amount = parse_strict_int(body.get("amount"))
+    if amount is None:
+        return 400, {"error": "bad_amount"}
+    coins = max(0, min(MAX_COINS, int(target["coins"] or 0) + amount))
+    max_coins = max(int(target.get("max_coins") or 0), coins)
+    DB.execute("UPDATE users SET coins = ?, max_coins = ? WHERE id = ?", (coins, max_coins, target_id))
+    updated = DB.query("SELECT * FROM users WHERE id = ?", (target_id,))[0]
+    log("admin grant", target_id, amount, "->", coins)
+    return 200, {"profile": profile_of(updated)}
+
+
+def api_admin_ban(headers, body):
+    admin, err = require_admin(headers)
+    if err:
+        return err
+    target_id = str(body.get("id") or "").strip().upper()
+    rows = DB.query("SELECT * FROM users WHERE id = ?", (target_id,))
+    if not rows:
+        return 404, {"error": "not_found"}
+    if target_id == admin["id"]:
+        return 400, {"error": "self"}
+    raw_minutes = body.get("minutes")
+    if raw_minutes is None:
+        raw_minutes = 60
+    minutes = parse_strict_int(raw_minutes)
+    if minutes is None or not (1 <= minutes <= MAX_BAN_MINUTES):
+        return 400, {"error": "bad_minutes"}
+    reason = body.get("reason")
+    if reason is not None:
+        reason = str(reason).strip()[:200] or None
+    until = int(time.time()) + minutes * 60
+    DB.execute(
+        "UPDATE users SET banned_until = ?, ban_reason = ? WHERE id = ?",
+        (until, reason, target_id),
+    )
+    updated = DB.query("SELECT * FROM users WHERE id = ?", (target_id,))[0]
+    log("admin ban", target_id, minutes, "min")
+    return 200, {"profile": profile_of(updated)}
+
+
+def api_admin_unban(headers, body):
+    _, err = require_admin(headers)
+    if err:
+        return err
+    target_id = str(body.get("id") or "").strip().upper()
+    if not DB.query("SELECT 1 FROM users WHERE id = ?", (target_id,)):
+        return 404, {"error": "not_found"}
+    DB.execute("UPDATE users SET banned_until = NULL, ban_reason = NULL WHERE id = ?", (target_id,))
+    updated = DB.query("SELECT * FROM users WHERE id = ?", (target_id,))[0]
+    log("admin unban", target_id)
     return 200, {"profile": profile_of(updated)}
 
 
@@ -528,6 +695,16 @@ def handle_api(method, path, headers, body):
             return api_friend_remove(headers, data)
         if path == "/api/friends/invite" and method == "POST":
             return api_friend_invite(headers, data)
+        if path.startswith("/api/profile/") and method == "GET":
+            return api_profile(path[len("/api/profile/"):])
+        if path == "/api/admin/users" and method == "GET":
+            return api_admin_users(headers)
+        if path == "/api/admin/grant" and method == "POST":
+            return api_admin_grant(headers, data)
+        if path == "/api/admin/ban" and method == "POST":
+            return api_admin_ban(headers, data)
+        if path == "/api/admin/unban" and method == "POST":
+            return api_admin_unban(headers, data)
         return 404, {"error": "not_found"}
     except Exception as exc:  # noqa: BLE001
         log("api error:", repr(exc))
@@ -576,7 +753,7 @@ class Conn:
         self.reader = reader
         self.writer = writer
         self.room = None
-        self.role = None
+        self.seat = None
         self.name = ""
         self.closed = False
         self.user_id = None
@@ -618,13 +795,16 @@ class Conn:
 
 
 class Room:
+    """Комната на 2–6 игроков. Место (seat) = индекс в members; seat 0 — хост."""
+
     def __init__(self, code):
         self.code = code
-        self.host = None
-        self.guest = None
+        self.members = []  # list[Conn]
+        self.names = []    # list[str]
+        self.ids = []      # list[str | None]
 
-    def other(self, conn):
-        return self.guest if conn is self.host else self.host
+    def info(self):
+        return [{"seat": i, "name": self.names[i], "id": self.ids[i]} for i in range(len(self.members))]
 
 
 class Server:
@@ -794,68 +974,110 @@ class Server:
                 return code
         raise RuntimeError("no free room codes")
 
+    async def banned_until_for_conn(self, conn):
+        """Epoch активного бана пользователя подключения либо 0."""
+        if not conn.user_id:
+            return 0
+        try:
+            return await asyncio.to_thread(ban_until_of_user, conn.user_id)
+        except Exception as exc:  # noqa: BLE001
+            log("ban check error:", repr(exc))
+            return 0
+
     async def create_room(self, conn, obj):
+        until = await self.banned_until_for_conn(conn)
+        if until:
+            await conn.send_json({"t": "error", "code": "banned", "until": until})
+            return
         self.leave(conn)
         code = self.new_code()
         room = Room(code)
-        room.host = conn
-        conn.room = room
-        conn.role = "host"
         conn.name = str(obj.get("name") or "Host")[:24]
+        room.members.append(conn)
+        room.names.append(conn.name)
+        room.ids.append(conn.user_id)
+        conn.room = room
+        conn.seat = 0
         self.rooms[code] = room
         log("room created", code, "by", conn.name)
-        await conn.send_json({"t": "created", "code": code})
+        await conn.send_json({"t": "created", "code": code, "seat": 0, "members": room.info()})
 
     async def join_room(self, conn, obj):
+        until = await self.banned_until_for_conn(conn)
+        if until:
+            await conn.send_json({"t": "error", "code": "banned", "until": until})
+            return
         code = str(obj.get("code") or "").strip().upper()
         name = str(obj.get("name") or "Guest")[:24]
         room = self.rooms.get(code)
-        if room is None or room.host is None:
+        if room is None or not room.members:
             await conn.send_json({"t": "error", "code": "room_not_found"})
             return
-        if room.guest is not None and room.guest is not conn:
+        if conn in room.members:
+            return  # уже в этой комнате — игнорируем
+        if len(room.members) >= MAX_SEATS:
             await conn.send_json({"t": "error", "code": "room_full"})
             return
         if conn.room is not None and conn.room is not room:
             self.leave(conn)
-        room.guest = conn
-        conn.room = room
-        conn.role = "guest"
+        seat = len(room.members)
         conn.name = name
-        log("room joined", code, "by", name)
-        await conn.send_json({"t": "joined", "code": code, "hostName": room.host.name})
-        if room.host is not None:
-            await room.host.send_json({"t": "peer", "name": name})
+        room.members.append(conn)
+        room.names.append(name)
+        room.ids.append(conn.user_id)
+        conn.room = room
+        conn.seat = seat
+        log("room joined", code, "seat", seat, "by", name)
+        members = room.info()
+        await conn.send_json({"t": "joined", "code": code, "seat": seat, "members": members})
+        for other in list(room.members):
+            if other is not conn and not other.closed:
+                await other.send_json({"t": "peer", "seat": seat, "name": name, "members": members})
 
     async def relay(self, conn, obj):
         room = conn.room
         if room is None:
             return
-        other = room.other(conn)
-        if other is not None and not other.closed:
-            await other.send_json({"t": "relay", "d": obj.get("d")})
+        msg = {"t": "relay", "from": conn.seat, "d": obj.get("d")}
+        for other in list(room.members):
+            if other is not conn and not other.closed:
+                await other.send_json(msg)
 
     def leave(self, conn):
         room = conn.room
         if room is None:
             return
         conn.room = None
-        other = room.other(conn)
-        if conn is room.host:
+        conn.seat = None
+        if conn not in room.members:
+            return
+        old_seat = room.members.index(conn)
+        room.members.pop(old_seat)
+        room.names.pop(old_seat)
+        room.ids.pop(old_seat)
+        if not room.members:
             if self.rooms.get(room.code) is room:
                 del self.rooms[room.code]
-            room.host = None
-            if other is not None:
-                other.room = None
-                if not other.closed:
-                    asyncio.create_task(other.send_json({"t": "peer_left"}))
             log("room closed", room.code)
-        else:
-            room.guest = None
-            if other is not None and not other.closed:
-                asyncio.create_task(other.send_json({"t": "peer_left"}))
-            log("guest left", room.code)
-        conn.role = None
+            return
+        if old_seat == 0:
+            # Ушёл хозяин (seat 0) — комната закрывается для всех.
+            if self.rooms.get(room.code) is room:
+                del self.rooms[room.code]
+            for other in room.members:
+                other.room = None
+                other.seat = None
+                if not other.closed:
+                    asyncio.create_task(other.send_json({"t": "room_closed"}))
+            log("room closed", room.code)
+            return
+        for i, other in enumerate(room.members):
+            other.seat = i
+        members = room.info()
+        for other in room.members:
+            if not other.closed:
+                asyncio.create_task(other.send_json({"t": "peer_left", "seat": old_seat, "members": members}))
+        log("player left", room.code, "seat", old_seat)
 
 
 def local_addresses():
